@@ -1,0 +1,269 @@
+name: Synthetic hosted isolation research
+
+'on': workflow_dispatch
+
+permissions: {}
+concurrency:
+  group: synthetic-hosted-isolation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  isolated-probe:
+    name: Synthetic runner isolation evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CANARY_ADMISSION: ${{ vars.HELM_CANARY_ADMISSION }}
+      CANARY_REVIEWED_REF: ${{ vars.HELM_CANARY_REVIEWED_REF }}
+      CANARY_REVIEWED_ACTOR: ${{ vars.HELM_CANARY_REVIEWED_ACTOR_ID }}
+      CANARY_GRANT_ISSUED: ${{ vars.HELM_CANARY_ISSUED_EPOCH }}
+      CANARY_EXTERNAL_REVIEW: ${{ vars.HELM_CANARY_EXTERNAL_REVIEW_SHA256 }}
+      CANARY_GRANT_EXPIRES: ${{ vars.HELM_CANARY_EXPIRES_EPOCH }}
+      CANARY_SOURCE_EXPECTED: ${{ vars.HELM_CANARY_SOURCE_MANIFEST_SHA256 }}
+      CANARY_REVIEWED_SHA: ${{ vars.HELM_CANARY_REVIEWED_SHA }}
+      CANARY_WORKFLOW_EXPECTED: ${{ vars.HELM_CANARY_WORKFLOW_SHA256 }}
+    steps:
+      - name: Verify review identity before trusted bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          validate_dispatch() {
+            local now=$1
+            [[ "$CANARY_ADMISSION" == owner-authorized-synthetic-normal-only ]] || return 1
+            [[ "$GITHUB_REPOSITORY" == andrii-dolzhenko/helmsight-app &&
+               "$GITHUB_REPOSITORY_ID" == 1497724301 && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || return 1
+            [[ "$GITHUB_REF" =~ ^refs/heads/ci-reviewed/hosted-canary-normal/[a-z0-9-]+$ &&
+               "$GITHUB_REF" == "$CANARY_REVIEWED_REF" && "$GITHUB_RUN_ATTEMPT" == 1 ]] || return 1
+            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" &&
+               "$GITHUB_SHA" == "$CANARY_REVIEWED_SHA" ]] || return 1
+            [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/hosted-isolation-canary.yml@$GITHUB_REF" ]] || return 1
+            [[ "$GITHUB_ACTOR" == andrii-dolzhenko && "$GITHUB_TRIGGERING_ACTOR" == "$GITHUB_ACTOR" &&
+               "$GITHUB_ACTOR_ID" == 164556809 && "$GITHUB_ACTOR_ID" == "$CANARY_REVIEWED_ACTOR" ]] || return 1
+            [[ "$CANARY_WORKFLOW_EXPECTED" =~ ^[0-9a-f]{64}$ && "$CANARY_SOURCE_EXPECTED" =~ ^[0-9a-f]{64}$ &&
+               "$CANARY_EXTERNAL_REVIEW" =~ ^[0-9a-f]{64}$ ]] || return 1
+            [[ "$CANARY_GRANT_ISSUED" =~ ^[1-9][0-9]{9}$ && "$CANARY_GRANT_EXPIRES" =~ ^[1-9][0-9]{9}$ ]] || return 1
+            (( CANARY_GRANT_ISSUED <= now && now < CANARY_GRANT_EXPIRES &&
+               CANARY_GRANT_EXPIRES - CANARY_GRANT_ISSUED <= 1200 ))
+          }
+          validate_dispatch "$(date +%s)"
+          umask 077
+          start=$(python3 -IB -c 'from time import monotonic; print(monotonic())')
+          bounded() {
+            /usr/bin/python3 -IB -c '
+          import subprocess,sys,time
+          start,cap,phase,*command=sys.argv[1:]
+          absolute=float(start)+720
+          end=min(absolute-60,float(start)+85) if phase=="setup" else absolute
+          remaining=min(float(cap),end-time.monotonic())
+          if remaining<=0:
+              raise SystemExit(2)
+          raise SystemExit(subprocess.run(command,timeout=remaining).returncode)
+          ' "$start" "$@"
+          }
+          work=$(bounded 3 setup /usr/bin/mktemp -d "$RUNNER_TEMP/helmsight-synthetic.XXXXXXXX")
+          trap 'bounded 4 cleanup /usr/bin/rm -rf --one-file-system -- "$work"' EXIT
+          bounded 3 setup /usr/bin/mkdir "$work/source"
+          git_safe() {
+            local cap=$1
+            shift
+            bounded "$cap" setup /usr/bin/env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+              GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+              GIT_ALLOW_PROTOCOL=https /usr/bin/git -c core.hooksPath=/dev/null "$@"
+          }
+          git_safe 3 init --quiet --bare "$work/git"
+          git_safe 45 --git-dir="$work/git" fetch --no-tags --depth=1 \
+            https://github.com/andrii-dolzhenko/helmsight-app.git "$GITHUB_SHA"
+          [[ "$(git_safe 3 --git-dir="$work/git" rev-parse FETCH_HEAD)" == "$GITHUB_SHA" ]]
+          git_safe 3 --git-dir="$work/git" show "$GITHUB_SHA:.github/workflows/hosted-isolation-canary.yml" > "$work/workflow"
+          actual=$(bounded 3 setup /usr/bin/sha256sum "$work/workflow")
+          actual=${actual%% *}
+          [[ "$actual" == "$CANARY_WORKFLOW_EXPECTED" ]]
+          for file in policy.py isolate.sh seal.py worker.py supervisor.py client.py; do
+            git_safe 3 --git-dir="$work/git" show "$GITHUB_SHA:scripts/ci/hosted-canary/$file" > "$work/source/$file"
+          done
+          /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
+            "GITHUB_REF=$GITHUB_REF" "GITHUB_SHA=$GITHUB_SHA" "GITHUB_WORKFLOW_REF=$GITHUB_WORKFLOW_REF" \
+            "GITHUB_WORKFLOW_SHA=$GITHUB_WORKFLOW_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" \
+            "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" "RUNNER_OS=$RUNNER_OS" "RUNNER_ARCH=$RUNNER_ARCH" \
+            "CANARY_ADMISSION=$CANARY_ADMISSION" "CANARY_REVIEWED_SHA=$CANARY_REVIEWED_SHA" \
+            "CANARY_REVIEWED_REF=$CANARY_REVIEWED_REF" "CANARY_REVIEWED_ACTOR=$CANARY_REVIEWED_ACTOR" \
+            "CANARY_GRANT_ISSUED=$CANARY_GRANT_ISSUED" "CANARY_EXTERNAL_REVIEW=$CANARY_EXTERNAL_REVIEW" \
+            "CANARY_GRANT_EXPIRES=$CANARY_GRANT_EXPIRES" "CANARY_SOURCE_EXPECTED=$CANARY_SOURCE_EXPECTED" \
+            "CANARY_WORKFLOW_ACTUAL=$actual" "CANARY_WORKFLOW_EXPECTED=$CANARY_WORKFLOW_EXPECTED" \
+            "CANARY_RUNNER_IMAGE=${ImageVersion:?}" "CANARY_RUNNER_UID=$(/usr/bin/id -u)" \
+            /usr/bin/python3 -IB - "$work/source" "$start" <<'TRUSTED_HANDOFF'
+          """The reviewed workflow embeds these bytes directly in its privileged step."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import secrets
+          import stat
+          import sys
+          import time
+
+          SOURCES = ("client.py", "isolate.sh", "policy.py", "seal.py", "supervisor.py", "worker.py")
+          EXEC = "import runpy,sys; p=sys.argv.pop(1); sys.path.insert(0,p); runpy.run_path(p+'/client.py',run_name='__main__')"
+
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def load_inputs(directory, uid, expected, work):
+              # Open every component without following symlinks and retain the final dirfd.
+              directory = Path(directory)
+              if not directory.is_absolute() or ".." in directory.parts:
+                  raise ValueError("Invalid source directory")
+              flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+              fd = os.open("/", flags)
+              try:
+                  for part in directory.parts[1:]:
+                      work()
+                      child = os.open(part, flags, dir_fd=fd)
+                      os.close(fd)
+                      fd = child
+                      st = os.fstat(fd)
+                      if st.st_uid not in (0, uid) or st.st_mode & 0o022:
+                          raise ValueError("Untrusted parent directory")
+                  if os.fstat(fd).st_uid != uid or set(os.listdir(fd)) != set(SOURCES):
+                      raise ValueError("Unexpected source directory contents")
+                  result = {}
+                  for name in SOURCES:
+                      work()
+                      flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                      with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
+                          st = os.fstat(stream.fileno())
+                          if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022 or st.st_nlink != 1:
+                              raise ValueError("Untrusted source inode")
+                          result[name] = stream.read(65537)
+                          if len(result[name]) > 65536:
+                              raise ValueError("Source exceeds size budget")
+                  manifest = {name: sha(data) for name,data in result.items()}
+                  packed = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+                  if sha(packed) != expected:
+                      raise ValueError("Source manifest differs from externally reviewed digest")
+                  return result, manifest
+              finally:
+                  os.close(fd)
+
+
+          def create_snapshot(root, files, work):
+              root.mkdir(mode=0o700)
+              source = root/"source"
+              source.mkdir(mode=0o700)
+              for name, payload in files.items():
+                  work()
+                  fd = os.open(source/name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+                  with os.fdopen(fd,"wb") as stream:
+                      stream.write(payload)
+              source.chmod(0o500)
+
+
+          def bootstrap(directory, started):
+              env = os.environ
+              if (os.geteuid() != 0 or sys.platform != "linux" or not 0 <= time.monotonic()-started <= 85
+                      or not re.fullmatch(r"[0-9a-f]{64}", env.get("CANARY_SOURCE_EXPECTED",""))):
+                  raise ValueError("Unexpected guest, review pin or bootstrap time")
+              issued = int(env["CANARY_GRANT_ISSUED"])
+              expires = int(env["CANARY_GRANT_EXPIRES"])
+              if not issued <= time.time() < expires <= issued+1200:
+                  raise ValueError("No short live external grant")
+
+              def work():
+                  if time.monotonic() >= started+660:
+                      raise TimeoutError("Bootstrap budget exhausted")
+
+              files, manifest = load_inputs(directory, int(env["CANARY_RUNNER_UID"]), env["CANARY_SOURCE_EXPECTED"], work)
+              token = secrets.token_hex(12)
+              root = Path("/run")/f"helmsight-canary-{token}"
+              create_snapshot(root, files, work)
+              work()
+              # Only verified, root-owned files may participate in the import graph.
+              os.execve("/usr/bin/python3", ["python3", "-IB", "-c", EXEC, str(root/"source"), str(root), str(started),
+                        json.dumps(manifest, separators=(",", ":"))], env)
+
+
+          if __name__ == "__main__":
+              bootstrap(sys.argv[1], float(sys.argv[2]))
+          TRUSTED_HANDOFF
+
+      - name: Read root-owned supervisor evidence without elevation
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -IB - <<'READ_ONLY_OBSERVER'
+          """Inline, unprivileged recovery from a root-owned receipt slot."""
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import sys
+          import time
+
+
+          def read_root(path):
+              parent = path.parent.lstat()
+              if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
+                  raise ValueError("Untrusted receipt parent")
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              with os.fdopen(fd,"rb") as file:
+                  st=os.fstat(file.fileno())
+                  if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o222:
+                      raise ValueError("Untrusted receipt inode")
+                  payload=file.read(65537)
+                  if len(payload)>65536:
+                      raise ValueError("Oversize receipt")
+              return json.loads(payload)
+
+
+          def collect(path, end, now, sleeper, read=read_root):
+              if not isinstance(end,(int,float)) or isinstance(end,bool) or not math.isfinite(end):
+                  raise ValueError("Invalid absolute deadline")
+              while now() < end:
+                  try:
+                      evidence=read(path)
+                  except FileNotFoundError:
+                      left=end-now()
+                      if left > 0:
+                          sleeper(min(.15,left))
+                  else:
+                      return evidence if now() < end else None
+              return None
+
+
+          def main():
+              env=os.environ
+              run,attempt=env["GITHUB_RUN_ID"],env["GITHUB_RUN_ATTEMPT"]
+              if not re.fullmatch(r"[1-9][0-9]{0,19}", run) or attempt!="1":
+                  return 2
+              try:
+                  ticket=read_root(Path("/run")/f"helmsight-canary-ticket-{run}-{attempt}.json")
+              except FileNotFoundError:
+                  print("CANARY_OBSERVATION INCOMPLETE")
+                  return 2
+              identity=ticket["identity"]
+              for field,key in (("repo","GITHUB_REPOSITORY"),("ref","GITHUB_REF"),("event_sha","GITHUB_SHA"),
+                                ("workflow_ref","GITHUB_WORKFLOW_REF"),("run_id","GITHUB_RUN_ID"),("attempt","GITHUB_RUN_ATTEMPT")):
+                  if identity[field]!=env[key]:
+                      raise ValueError("Receipt expected-run binding differs")
+              token=ticket["token"]
+              if not re.fullmatch(r"[a-f0-9]{24}",token):
+                  raise ValueError("Bad token")
+              path=Path("/run")/f"helmsight-canary-{token}"/"evidence.json"
+              evidence=collect(path,ticket["deadline"],time.monotonic,time.sleep)
+              if evidence is None:
+                  print("CANARY_OBSERVATION INCOMPLETE")
+                  return 2
+              print("CANARY_EVIDENCE "+json.dumps(evidence,sort_keys=True),flush=True)
+              return 0 if evidence.get("final") else 2
+
+
+          if __name__=="__main__":
+              sys.exit(main())
+          READ_ONLY_OBSERVER
